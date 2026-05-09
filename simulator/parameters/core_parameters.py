@@ -218,6 +218,63 @@ class MappingParameters(BaseParameters):
 
 
 @dataclass(repr=False)
+class PhysicalWeightPlacementRecord(BaseParameters):
+    """Physical placement information for a single weight tile.
+
+    The logical coordinates identify where the tile comes from in CrossSim's 2D
+    layer matrix, where rows correspond to output channels/features and columns
+    correspond to input features/flattened kernel entries. The physical
+    coordinates identify where that tile should be placed in the physical CIM
+    array canvas.
+
+    Attributes:
+        layer_id (int): Optional model/compiler layer identifier.
+        layer_name (str): Optional PyTorch module path for the source layer.
+        slice_id (int): Optional model/compiler tile identifier.
+        logical_y (int): Source column/input start in the CrossSim 2D matrix.
+            A negative value means the logical source should be inferred later.
+        logical_x (int): Source row/output start in the CrossSim 2D matrix.
+            A negative value means the logical source should be inferred later.
+        pos_y (int): Physical Y/input-axis start coordinate in the CIM array.
+        pos_x (int): Physical X/output-axis start coordinate in the CIM array.
+        size_h (int): Tile height along the Y/input axis.
+        size_w (int): Tile width along the X/output axis.
+        array_id (int): Optional physical CIM array identifier.
+        bin_id (int): Optional physical bin identifier within an array.
+        array_h (int): Optional physical array height along the Y/input axis.
+        array_w (int): Optional physical array width along the X/output axis.
+    """
+
+    layer_id: int = -1
+    layer_name: str = ""
+    slice_id: int = -1
+    logical_y: int = -1
+    logical_x: int = -1
+    pos_y: int = 0
+    pos_x: int = 0
+    size_h: int = 0
+    size_w: int = 0
+    array_id: int = -1
+    bin_id: int = -1
+    array_h: int = 0
+    array_w: int = 0
+
+    def validate(self) -> None:
+        """Validate physical placement coordinates and tile dimensions."""
+        super().validate()
+        if self.pos_y < 0 or self.pos_x < 0:
+            raise ValueError("Physical placement coordinates must be non-negative")
+        if self.size_h <= 0 or self.size_w <= 0:
+            raise ValueError("Physical placement tile size must be positive")
+        if self.logical_y < -1 or self.logical_x < -1:
+            raise ValueError(
+                "Logical placement coordinates must be non-negative or -1",
+            )
+        if self.array_h < 0 or self.array_w < 0:
+            raise ValueError("Physical array dimensions must be non-negative")
+
+
+@dataclass(repr=False)
 class WeightMappingParameters(MappingParameters):
     """Parameters for mapping weights specifically.
 
@@ -234,12 +291,30 @@ class WeightMappingParameters(MappingParameters):
         col_partition_strategy (PartitionStrategy): How to split matrix columns across
             multiple subarrays. This is used only when no equal divisors are found with
             col_partition_priority.
+        physical_placement (list[PhysicalWeightPlacementRecord]): Optional external
+            physical placement records. When populated, higher-level core mapping code
+            can use these records to place logical weight tiles at explicit physical
+            coordinates instead of using automatic row/column partitioning.
     """
 
     row_partition_priority: list[int] = field(default_factory=list)
     col_partition_priority: list[int] = field(default_factory=list)
     row_partition_strategy: PartitionStrategy = PartitionStrategy.EQUAL
     col_partition_strategy: PartitionStrategy = PartitionStrategy.EQUAL
+    physical_placement: list[PhysicalWeightPlacementRecord] = field(
+        default_factory=list,
+    )
+
+    def __setattr__(self, name, value) -> None:
+        """Convert placement dictionaries to physical placement records."""
+        if name == "physical_placement" and value is not None:
+            value = [
+                PhysicalWeightPlacementRecord(**record)
+                if isinstance(record, dict)
+                else record
+                for record in value
+            ]
+        super().__setattr__(name, value)
 
 
 @dataclass(repr=False)
