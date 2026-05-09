@@ -1,0 +1,29 @@
+# === 自訂忽略的資料夾與大型檔案 ===
+
+# 忽略特定資料夾
+cifar-10-batches-py/
+data/
+
+# 忽略超大壓縮檔 (170MB)
+cifar-10-python.tar.gz
+# 忽略 tutorial 內的特定資料集與壓縮檔
+tutorial/ISCA2024/MNIST/
+tutorial/ISCA2024/cifar-10-python.tar.gz
+# 忽略 dnn 應用程式的 data 資料夾
+applications/dnn/data/
+# 忽略 dnn 應用程式的 inference 資料夾
+applications/dnn/inference/
+
+# 忽略 tutorial 資料夾中常見的大型資料或 AI 模型權重檔
+tutorial/**/*.pt
+tutorial/**/*.pth
+tutorial/**/*.h5
+tutorial/**/*.npy
+tutorial/**/*.npz
+tutorial/**/*.csv
+tutorial/**/*.dat
+
+# (強烈建議) 忽略 Python 與編譯產生的暫存資料夾
+build/
+*.egg-info/
+__pycache__/
