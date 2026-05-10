@@ -30,7 +30,7 @@ from warnings import warn
 from simulator.algorithms.dnn.torch.conv import AnalogConv1d, AnalogConv2d, AnalogConv3d
 from simulator.algorithms.dnn.torch.linear import AnalogLinear
 
-from typing import Callable
+from typing import Callable, Mapping
 
 _conversion_map = {
     Linear: AnalogLinear,
@@ -45,18 +45,12 @@ CrossSimParameterList = list[CrossSimParameters]
 # fail in some cases. Look into how to avoid it, and/or if it is a problem
 # for our use case.
 
-#接收 PyTorch 模型 (Module) 和 CrossSim 的硬體參數 (params)，然後回傳一個新的模型 analog_model
-
-# params: CrossSimParameters | list[CrossSimParameters | CrossSimParameterList] 這個型別宣告，
-# 它代表 params 參數可以接受三種不同形式的輸入
-
 def from_torch(
     model: Module,
     params: CrossSimParameters | list[CrossSimParameters | CrossSimParameterList],
-    # 參數控制如何在類比陣列中處理偏置 (bias)
     bias_rows: int | list[int] = 0,
-    # 將(Batch Normalization) 層「融合」到前一層的卷積或全連接層中
     fuse_batchnorm: bool = False,
+    placement_by_layer: Mapping[str, list] | None = None,
 ) -> Module:
     """Convert a torch model to use CrossSim layers.
 
@@ -84,6 +78,12 @@ def from_torch(
             Bool indicating whether to fuse BatchNorm layers into the weights.
             For most analog systems BatchNorm is inefficient to compute so
             fusing them into the weight matrices is a good choice.
+        placement_by_layer:
+            Optional mapping from PyTorch module path (for example,
+            ``"layers.3.block.3"``) to a list of physical placement records for
+            that layer. Records are copied into
+            ``params.core.mapping.weights.physical_placement`` before the layer is
+            converted.
 
     Returns:
         A copy of the input model with layers replaced with CrossSim equivalents
@@ -91,6 +91,11 @@ def from_torch(
     # Currently no convertible layers can have children so just bail out early
     # if the model is actually convertible
     if type(model) in _conversion_map:
+        if placement_by_layer is not None:
+            params = _copy_params_with_layer_placement(
+                params,
+                placement_by_layer.get("", []),
+            )
         return _conversion_map[type(model)].from_torch(model, params, bias_rows)
 
     # Enumerate the convertible layers for error checking
@@ -125,13 +130,19 @@ def from_torch(
     else:
         bias_rows_ = bias_rows
 
-    _convert_children_from_torch(analog_model, params_, bias_rows_)
+    if placement_by_layer is not None:
+        _warn_unused_placement_layers(analog_model, placement_by_layer)
+
+    _convert_children_from_torch(
+        analog_model,
+        params_,
+        bias_rows_,
+        placement_by_layer=placement_by_layer,
+    )
 
     return analog_model
 
-# physical_weights: boolFalse (預設): 還原後的模型會使用 Analog 層中儲存的理想（未受誤差影響）權重。
 
-# True: 還原後的模型會使用 AnalogCore 內部儲存的物理權重
 def to_torch(
     model: Module,
     physical_weights: bool | list[bool] = False,
@@ -182,7 +193,7 @@ def to_torch(
 
     return torch_model
 
-#回傳可以被轉換成CROSSSIM版本的layer
+
 def convertible_modules(model: Module) -> list[Module]:
     """Returns a list of layers in a model with CrossSim equivalents.
 
@@ -201,7 +212,7 @@ def convertible_modules(model: Module) -> list[Module]:
         lambda module: type(module) in _conversion_map,
     )
 
-#回傳被轉換成CROSSSIM版本的layer
+
 def analog_modules(model: Module) -> list[Module]:
     """Returns a list of CrossSim layers in a models.
 
@@ -220,7 +231,7 @@ def analog_modules(model: Module) -> list[Module]:
         lambda module: type(module) in _conversion_map.values(),
     )
 
-#回傳不可以被轉換成CROSSSIM版本的layer
+
 def inconvertible_modules(model: Module) -> list[Module]:
     """Returns a list of layers in a model without CrossSim equivalents.
 
@@ -239,7 +250,7 @@ def inconvertible_modules(model: Module) -> list[Module]:
         lambda module: type(module) not in _conversion_map,
     )
 
-# 將標準的 layer.weight 中的理想權重同步到 AnalogCore 內部的類比權重，並重新取樣寫入誤差等初始化時的誤差 在 optimizer.step() 之後呼叫
+
 def synchronize(model: Module) -> None:
     """Synchronize layer.weight with the analog weight for all model in the module.
 
@@ -253,7 +264,7 @@ def synchronize(model: Module) -> None:
     for layer in analog_modules(model):
         layer.synchronize()
 
-# 重新取樣隨機的電導誤差  需要為整個模型的類比層重新隨機生成硬體誤差時使用
+
 def reinitialize(model: Module) -> None:
     """Call reinitialize on all analog layers in the module.
 
@@ -270,17 +281,26 @@ def reinitialize(model: Module) -> None:
 
 def _convert_children_from_torch(
     module: Module,
-    params: CrossSimParameters | list[CrossSimParameters],
+    params: CrossSimParameters | list[CrossSimParameters | CrossSimParameterList],
     bias_rows: int | list[int],
+    placement_by_layer: Mapping[str, list] | None = None,
+    prefix: str = "",
 ):
     # Use named children so we can modify children by name (with setattr) later
     for name, child in module.named_children():
+        full_name = f"{prefix}.{name}" if prefix else name
         # If this is a child we know how to convert, convert it
         if type(child) in _conversion_map:
             if isinstance(params, CrossSimParameters):
                 params_ = params
             else:
                 params_ = params.pop()
+
+            if placement_by_layer is not None:
+                params_ = _copy_params_with_layer_placement(
+                    params_,
+                    placement_by_layer.get(full_name, []),
+                )
 
             if isinstance(bias_rows, int):
                 bias_rows_ = bias_rows
@@ -294,7 +314,52 @@ def _convert_children_from_torch(
             )
 
         # Then recursively descend
-        _convert_children_from_torch(child, params, bias_rows)
+        _convert_children_from_torch(
+            child,
+            params,
+            bias_rows,
+            placement_by_layer=placement_by_layer,
+            prefix=full_name,
+        )
+
+
+def _copy_params_with_layer_placement(
+    params: CrossSimParameters | CrossSimParameterList,
+    placement_records: list,
+) -> CrossSimParameters | CrossSimParameterList:
+    """Copy params and attach physical placement records to each params object."""
+    if isinstance(params, CrossSimParameters):
+        params_ = params.copy()
+        params_.core.mapping.weights.physical_placement = placement_records
+        return params_
+
+    params_ = [param.copy() for param in params]
+    for param in params_:
+        param.core.mapping.weights.physical_placement = placement_records
+    return params_
+
+
+def _warn_unused_placement_layers(
+    model: Module,
+    placement_by_layer: Mapping[str, list],
+) -> None:
+    """Warn if placement records target names that are not convertible modules."""
+    convertible_layer_names = {
+        name
+        for name, module in model.named_modules()
+        if name and type(module) in _conversion_map
+    }
+    unused_layer_names = set(placement_by_layer) - convertible_layer_names
+    if unused_layer_names:
+        warn(
+            (
+                "Physical placement records were provided for module names that "
+                "are not convertible CrossSim layers: "
+                + ", ".join(sorted(unused_layer_names))
+            ),
+            category=RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def _convert_children_to_torch(
